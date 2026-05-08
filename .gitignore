@@ -1,0 +1,15 @@
+# 中间产物
+convert/check*.onnx
+
+# 运行时产物
+deploy/result.jpg
+deploy/output.avi
+deploy/bus.jpg
+
+# 校准数据
+convert/calib_images/
+convert/coco_dataset.txt
+
+# Python
+__pycache__/
+*.pyc
