@@ -122,6 +122,25 @@ struct MjpegServer {
     }
 };
 
+// ─── RGA resize ──────────────────────────────────
+struct RgaResizer {
+    void* h=nullptr;int(*blt)(rga_info_t*,rga_info_t*,rga_info_t*)=nullptr;bool ok=false;
+    bool load(){h=dlopen("librga.so",RTLD_LAZY);if(!h)return false;
+        auto f=(int(*)())dlsym(h,"c_RkRgaInit");if(!f||f()!=0){dlclose(h);return false;}
+        blt=(int(*)(rga_info_t*,rga_info_t*,rga_info_t*))dlsym(h,"c_RkRgaBlit");
+        if(!blt){dlclose(h);return false;}
+        ok=true;return true;}
+    ~RgaResizer(){if(h)dlclose(h);}
+    bool resize(unsigned char*src,int sw,int sh,unsigned char*dst,int dw,int dh,int nw,int nh){
+        if(!ok)return false;
+        rga_info_t s={},d={};s.fd=-1;s.mmuFlag=1;s.virAddr=src;
+        d.fd=-1;d.mmuFlag=1;d.virAddr=dst;d.nn.nn_flag=0;
+        rga_set_rect(&s.rect,0,0,sw,sh,sw,sh,RK_FORMAT_RGB_888);
+        rga_set_rect(&d.rect,dw,dh,nw,nh,MODEL_W,MODEL_H,RK_FORMAT_RGB_888);
+        return blt(&s,&d,nullptr)==0;
+    }
+};
+
 // ─── 数据结构 ───────────────────────────────────
 struct Detection { float x1, y1, x2, y2, score; int cls; };
 
@@ -245,6 +264,10 @@ int main(int argc, char** argv) {
     // Camera
     V4L2 cam; if(!cam.open_dev("/dev/video1",640,480)&&!cam.open_dev("/dev/video0",640,480)){fprintf(stderr,"No cam\n");return 1;}
 
+    // RGA resize (optional, CPU fallback if fails)
+    RgaResizer rga_r;
+    if(rga_r.load()) printf("RGA resize OK\n"); else printf("RGA not available, CPU letterbox\n");
+
     // NPU
     rknn_context ctx=0;rknn_init(&ctx,(void*)argv[1],0,0,nullptr);
     rknn_set_core_mask(ctx,RKNN_NPU_CORE_0);
@@ -281,15 +304,19 @@ int main(int argc, char** argv) {
         unsigned char* yuyv = cam.grab();
         if(!yuyv) break;
 
-        // YUYV→RGB + letterbox → blob
+        // YUYV→RGB (CPU) + RGA resize/letterbox (硬件, 回退CPU)
         yuyv_to_rgb(yuyv, rgb, cam.w, cam.h);
-        float r = min((float)MODEL_W/cam.w, (float)MODEL_H/cam.h);
-        int nw=(int)(cam.w*r), nh=(int)(cam.h*r), dw=(MODEL_W-nw)/2, dh=(MODEL_H-nh)/2;
+        float ratio = min((float)MODEL_W/cam.w, (float)MODEL_H/cam.h);
+        int nw=(int)(cam.w*ratio), nh=(int)(cam.h*ratio);
+        int dw=(MODEL_W-nw)/2, dh=(MODEL_H-nh)/2;
         memset(blob,114,MODEL_W*MODEL_H*3);
-        for(int y=0;y<nh;y++){int sy=(int)(y/r);
-            for(int x=0;x<nw;x++){int sx=(int)(x/r);
-                unsigned char*d=blob+((dh+y)*MODEL_W+dw+x)*3, *s=rgb+(sy*cam.w+sx)*3;
-                d[0]=s[0];d[1]=s[1];d[2]=s[2];}}
+        if(!rga_r.resize(rgb,cam.w,cam.h,blob,dw,dh,nw,nh)){
+            // CPU letterbox
+            for(int y=0;y<nh;y++){int sy=(int)(y/ratio);
+                for(int x=0;x<nw;x++){int sx=(int)(x/ratio);
+                    unsigned char*d=blob+((dh+y)*MODEL_W+dw+x)*3, *s=rgb+(sy*cam.w+sx)*3;
+                    d[0]=s[0];d[1]=s[1];d[2]=s[2];}}
+        }
 
         // 每帧重设输入(blob内容变了)
         rknn_inputs_set(ctx,1,in);
@@ -299,7 +326,7 @@ int main(int argc, char** argv) {
         bool need_sig=(oa[0].type!=2);
 
 
-        auto dets=postprocess(ots,oa.data(),need_sig,r,dw,dh);
+        auto dets=postprocess(ots,oa.data(),need_sig,ratio,dw,dh);
         rknn_outputs_release(ctx,io.n_output,ots);
 
         // 画框 + 标签 + 中心坐标
