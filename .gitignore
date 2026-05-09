@@ -1,15 +1,32 @@
-# 中间产物
-convert/check*.onnx
+# 二进制模型
+*.rknn
+*.pt
+*.onnx
 
-# 运行时产物
-deploy/result.jpg
-deploy/output.avi
-deploy/bus.jpg
+# 数据集
+coco128/
+coco128.zip
+calib.txt
 
-# 校准数据
-convert/calib_images/
-convert/coco_dataset.txt
+# 编译产物
+*.log
+yolov8_cam
+yolov8_mt
+yolov8_stream
+yolov8_full
 
-# Python
-__pycache__/
-*.pyc
+# IDE
+.vscode/
+.claude/
+
+# 图片
+*.jpg
+
+# 参考代码(只读)
+rknn_model_zoo/
+ultralytics_yolov8/
+
+# 临时
+control/
+tmp/
+convert/build.log
