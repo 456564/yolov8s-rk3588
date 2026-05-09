@@ -8,6 +8,7 @@ from rknnlite.api import RKNNLite
 import sys
 import time
 import threading
+from queue import Queue
 
 # 只检测人，标签只保留 person
 CLASSES = ["person"]
@@ -18,6 +19,7 @@ PERSON_CLS = 0  # person 类 ID
 TARGET_CLASSES = [PERSON_CLS]  # 只检人，需要多类时加进来
 
 MODEL_PATH = "yolov8n_fp16.rknn"
+MODEL_IS_INT8 = False
 IMG_SIZE = 640
 CONF_THRES = 0.51
 IOU_THRES = 0.45
@@ -46,9 +48,12 @@ def postprocess(outputs, r, offset, conf_thres=0.25, iou_thres=0.45):
     pred = pred.T  # (8400, 84)
 
     boxes = pred[:, :4]
-    # FP16 模型: 只算目标类的 sigmoid
-    raw_cls = pred[:, 4:][:, TARGET_CLASSES]  # (8400, N) 目标类原始值
-    target_scores = 1.0 / (1.0 + np.exp(-raw_cls))  # sigmoid
+    # 目标类分值
+    raw_cls = pred[:, 4:][:, TARGET_CLASSES]  # (8400, N)
+    if MODEL_IS_INT8:
+        target_scores = raw_cls  # INT8 模型输出含 sigmoid
+    else:
+        target_scores = 1.0 / (1.0 + np.exp(-raw_cls))  # FP16 需 sigmoid
     max_scores = target_scores.max(axis=1)  # (8400,)
     keep = max_scores > conf_thres
 
@@ -137,20 +142,66 @@ class V4L2Capture:
         self.cap.release()
 
 
-def main():
-    # 加载模型（只一次）
-    rknn = RKNNLite()
-    ret = rknn.load_rknn(MODEL_PATH)
-    if ret != 0:
-        print(f"加载 RKNN 模型失败: {ret}")
-        sys.exit(1)
-    ret = rknn.init_runtime(core_mask=RKNNLite.NPU_CORE_ALL)
-    if ret != 0:
-        print(f"初始化 NPU 运行时失败: {ret}")
-        sys.exit(1)
+class MultiCoreInfer:
+    """三核 NPU 并行推理引擎"""
 
+    def __init__(self, model_path):
+        self.models = []
+        self.queues = [Queue(2) for _ in range(3)]  # 提交队列
+        self.results = [Queue(2) for _ in range(3)]  # 结果队列
+        self.cores = [RKNNLite.NPU_CORE_0,
+                      RKNNLite.NPU_CORE_1,
+                      RKNNLite.NPU_CORE_2]
+        for i in range(3):
+            rknn = RKNNLite()
+            rknn.load_rknn(model_path)
+            rknn.init_runtime(core_mask=self.cores[i])
+            self.models.append(rknn)
+            t = threading.Thread(target=self._worker, args=(i,), daemon=True)
+            t.start()
+        self.counter = 0
+
+    def _worker(self, core_id):
+        while True:
+            task = self.queues[core_id].get()
+            if task is None:
+                break
+            idx, blob, ratio, offset = task
+            outputs = self.models[core_id].inference(inputs=[blob])
+            self.results[core_id].put((idx, outputs, ratio, offset))
+
+    def submit(self, frame):
+        blob, ratio, offset = letterbox(frame, IMG_SIZE)
+        blob = np.expand_dims(blob, axis=0)
+        core = self.counter % 3
+        self.counter += 1
+        self.queues[core].put((self.counter - 1, blob, ratio, offset))
+        return self.counter - 1
+
+    def collect(self):
+        """收集已完成的结果(非阻塞)"""
+        ready = []
+        for core in range(3):
+            while not self.results[core].empty():
+                ready.append(self.results[core].get_nowait())
+        ready.sort(key=lambda x: x[0])  # 按帧序号排序
+        return ready
+
+    def release(self):
+        for q in self.queues:
+            q.put(None)
+
+
+def main():
     # 判断来源: 图片 or 摄像头
     if len(sys.argv) > 1:
+        rknn = RKNNLite()
+        ret = rknn.load_rknn(MODEL_PATH)
+        if ret != 0:
+            print(f"加载 RKNN 模型失败: {ret}")
+            sys.exit(1)
+        ret = rknn.init_runtime(core_mask=RKNNLite.NPU_CORE_ALL)
+
         # 图片模式
         img = cv2.imread(sys.argv[1])
         if img is None:
@@ -170,19 +221,25 @@ def main():
         cv2.imwrite(out_path, img)
         print(f"推理耗时: {(t1 - t0) * 1000:.1f}ms, "
               f"检测到 {len(dets)} 个目标, 保存至 {out_path}")
+        rknn.release()
     else:
-        # 摄像头模式 — V4L2 直连 + 后台抓帧
+        # 摄像头模式 — 单实例(已自动三核)
         cap = None
         for cam_id in [0, 1, 2]:
             try:
                 cap = V4L2Capture(cam_id)
-                print(f"使用 /dev/video{cam_id} (V4L2+MJPEG, 后台抓帧)")
+                print(f"使用 /dev/video{cam_id}")
                 break
             except RuntimeError:
                 pass
         if cap is None:
             print("所有摄像头均不可用")
             sys.exit(1)
+
+        # 单实例加载(内部 multi-core-model-mode=7)
+        rknn = RKNNLite()
+        rknn.load_rknn(MODEL_PATH)
+        rknn.init_runtime(core_mask=RKNNLite.NPU_CORE_ALL)
 
         frame = cap.read()
         w, h = frame.shape[1], frame.shape[0]
@@ -191,56 +248,49 @@ def main():
         cv2.resizeWindow("YOLOv8n RK3588", DISP_W, DISP_H)
         print(f"摄像头已启动 {w}x{h}, 按 'q' 退出")
 
-        t_read, t_prep, t_infer, t_post, t_draw, t_show = [], [], [], [], [], []
-        print_interval = 30
+        t_infer, t_post, t_cap = [], [], []
         frame_count = 0
+        fps = 0.0
         while True:
             t0 = time.time()
             frame = cap.read()
+            t1 = time.time()
             if frame is None:
                 break
-            t1 = time.time()
 
-            input_blob, ratio, offset = letterbox(frame, IMG_SIZE)
-            input_blob = np.expand_dims(input_blob, axis=0)
+            blob, ratio, offset = letterbox(frame, IMG_SIZE)
+            blob = np.expand_dims(blob, axis=0)
+
             t2 = time.time()
-
-            outputs = rknn.inference(inputs=[input_blob])
+            outputs = rknn.inference(inputs=[blob])
             t3 = time.time()
 
             dets = postprocess(outputs, ratio, offset, CONF_THRES, IOU_THRES)
+            draw_detections(frame, dets)
             t4 = time.time()
 
-            draw_detections(frame, dets)
-            t5 = time.time()
-
-            for lst, val in [(t_read, t1-t0), (t_prep, t2-t1), (t_infer, t3-t2),
-                             (t_post, t4-t3), (t_draw, t5-t4)]:
-                lst.append(val)
-                if len(lst) > 30:
-                    lst.pop(0)
-
+            t_cap.append(t1 - t0)
+            t_infer.append(t3 - t2)
+            t_post.append(t4 - t3)
             frame_count += 1
-            if frame_count % print_interval == 0:
-                avg = lambda v: sum(v) / len(v) * 1000
-                print(f"capture:{avg(t_read):.1f}ms prep:{avg(t_prep):.1f}ms "
-                      f"NPU:{avg(t_infer):.1f}ms "
-                      f"post:{avg(t_post):.1f}ms draw:{avg(t_draw):.1f}ms")
 
-            total = (sum(t_read)/len(t_read) + sum(t_infer)/len(t_infer))
-            fps = 1.0 / total if total > 0 else 0
+            if frame_count % 30 == 0:
+                avg = lambda v: sum(v)/len(v)*1000
+                print(f"抓帧:{avg(t_cap):.1f}ms NPU:{avg(t_infer):.1f}ms 后处理:{avg(t_post):.1f}ms")
+                fps = 1000 / (avg(t_cap) + avg(t_infer) + avg(t_post))
+                print(f"FPS: {fps:.1f}")
+                t_cap, t_infer, t_post = [], [], []
+
             cv2.putText(frame, f"FPS: {fps:.1f}", (10, 30),
                         cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-            disp = cv2.resize(frame, (DISP_W, DISP_H))
-            cv2.imshow("YOLOv8n RK3588", disp)
-            cv2.waitKey(1)
+            d = cv2.resize(frame, (DISP_W, DISP_H))
+            cv2.imshow("YOLOv8n RK3588", d)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
 
+        rknn.release()
         cap.release()
         cv2.destroyAllWindows()
-
-    rknn.release()
 
 
 if __name__ == "__main__":
