@@ -10,10 +10,13 @@ calib.txt
 
 # 编译产物
 *.log
+__pycache__/
+*.pyc
 yolov8_cam
 yolov8_mt
 yolov8_stream
 yolov8_full
+yolov8_stream_best
 
 # IDE
 .vscode/
@@ -26,7 +29,12 @@ yolov8_full
 rknn_model_zoo/
 ultralytics_yolov8/
 
+# 转换中间产物
+convert/*.data
+convert/*.model
+convert/*.quantization.cfg
+convert/build.log
+
 # 临时
 control/
 tmp/
-convert/build.log

@@ -15,3 +15,4 @@ if [ -d /home/cat/yolov8/3rd/opencv ]; then
     LIB2="$LIB2 -lopencv_core -lopencv_imgproc -lopencv_imgcodecs -lopencv_videoio"
 fi
 $CXX -o yolov8_full yolov8_full.cpp $INC2 $LIB2 && echo "OK: yolov8_full"
+$CXX -o yolov8_stream_best yolov8_stream_best.cpp $INC $LIB -ldl && echo "OK: yolov8_stream_best (best.onnx)"

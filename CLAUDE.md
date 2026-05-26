@@ -8,9 +8,9 @@
 ## 环境
 
 ### 板端 (RK3588)
-- IP: 192.168.137.191
-- 用户: cat / temppwd
-- 远程路径: /home/cat/yolov8/
+- IP: YOUR_BOARD_IP
+- 用户: YOUR_USERNAME
+- 远程路径: /home/YOUR_USERNAME/yolov8/
 - 同步: VS Code SFTP 扩展 (配置见 .vscode/sftp.json)
 
 ### PC 端
@@ -36,8 +36,8 @@
 
 ### 板端操作
 ```bash
-# SSH 登录 (在终端手动输入密码 temppwd)
-ssh cat@192.168.137.194
+# SSH 登录 (在终端手动输入密码)
+ssh YOUR_USERNAME@YOUR_BOARD_IP
 
 # 查看 NPU 驱动
 dmesg | grep -i rknpu
