@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/platform-RK3588-brightgreen)]()
 [![NPU](https://img.shields.io/badge/NPU-6TOPS%20INT8-blue)]()
 
-将 YOLOv8 部署到 **RK3588 板端 NPU** 的完整方案，含 USB 摄像头实时 MJPEG 推流。无人机/机器人场景即插即用。
+YOLOv8s 在 RK3588 上的部署、量化和性能优化，含 USB 摄像头实时 MJPEG 推流。
 
 ---
 
